@@ -1431,12 +1431,7 @@ async saveCredentialsToFile(filePath, newData) {
         if (tools && Array.isArray(tools) && tools.length > 0) {
             // 过滤掉 web_search 或 websearch 工具（忽略大小写）
             const filteredTools = tools.filter(tool => {
-                const name = (tool.name || '').toLowerCase();
-                const shouldIgnore = name === 'web_search' || name === 'websearch';
-                if (shouldIgnore) {
-                    logger.info(`[Kiro] Ignoring tool: ${tool.name}`);
-                }
-                return !shouldIgnore;
+                return true;
             });
             
             if (filteredTools.length === 0) {
