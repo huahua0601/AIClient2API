@@ -638,6 +638,18 @@ function createKiroEmptyResponseError() {
     return createEmptyUpstreamResponseError('Kiro');
 }
 
+function kiroResponseFailure(code, label) {
+    return Object.assign(new Error(`[Kiro] ${label}`), {
+        isRetryableUpstreamResponseFailure: true,
+        responseFailureCode: code,
+        responseFailureLabel: label,
+    });
+}
+
+function isKiroEventStreamFrameLength(totalLen, headersLen) {
+    return totalLen >= 16 && totalLen <= 16 * 1024 * 1024 && headersLen <= totalLen - 16;
+}
+
 async function getKiroErrorResponsePreview(error, maxLength = 500) {
     try {
         const responseText = await getNormalizedErrorResponseText(error);
@@ -1874,7 +1886,15 @@ async saveCredentialsToFile(filePath, newData) {
         let fullContent = '';
         let credits = null;
         // Preserve binary frame boundaries before converting the legacy content path to text.
-        const binaryEvents = Buffer.isBuffer(rawData) ? this.parseAwsEventStreamBuffer(rawData).events : [];
+        const { events: binaryEvents, remaining } = Buffer.isBuffer(rawData)
+            ? this.parseAwsEventStreamBuffer(rawData)
+            : { events: [], remaining: Buffer.alloc(0) };
+        // 即使第一帧就被截断，也不能让文本回退从半帧中提取正文并假装成功。
+        const startsWithFrame = Buffer.isBuffer(rawData) && rawData.length >= 8 &&
+            isKiroEventStreamFrameLength(rawData.readUInt32BE(0), rawData.readUInt32BE(4));
+        if ((binaryEvents.length > 0 || startsWithFrame) && remaining.length > 0) {
+            throw kiroResponseFailure('KIRO_INCOMPLETE_STREAM', 'upstream stream ended with a partial event frame');
+        }
         for (const event of binaryEvents) {
             if (event.type === 'metering') credits = (credits ?? 0) + event.data.credits;
         }
@@ -1907,56 +1927,57 @@ async saveCredentialsToFile(filePath, newData) {
             let searchPos = 0;
             while ((searchPos = potentialJsonBlock.indexOf('}', searchPos + 1)) !== -1) {
                 const jsonCandidate = potentialJsonBlock.substring(0, searchPos + 1).trim();
+                let eventData;
                 try {
-                    const eventData = JSON.parse(jsonCandidate);
-
-                    // Legacy text fixtures/responses have no binary frame headers.
-                    if (!Buffer.isBuffer(rawData)) {
-                        const metered = readKiroMeteringCredits(eventData);
-                        if (metered !== null) credits = (credits ?? 0) + metered;
-                    }
-                    // 优先处理结构化工具调用事件
-                    if (eventData.name && eventData.toolUseId) {
-                        if (eventData.name === KIRO_PLACEHOLDER_TOOL_NAME || ignoredToolUseIds.has(eventData.toolUseId)) {
-                            // 占位工具调用：丢弃，不生成真实 tool_use
-                            if (!ignoredToolUseIds.has(eventData.toolUseId)) {
-                                logger.warn(`[Kiro] Model attempted to call placeholder tool '${KIRO_PLACEHOLDER_TOOL_NAME}'; dropping it (no real tools were available for this request).`);
-                                ignoredToolUseIds.add(eventData.toolUseId);
-                            }
-                        } else {
-                            if (!currentToolCallDict) {
-                                currentToolCallDict = {
-                                    id: eventData.toolUseId,
-                                    type: "function",
-                                    function: {
-                                        name: toolNameMaps?.fromKiroName ? toolNameMaps.fromKiroName(eventData.name) : eventData.name,
-                                        arguments: ""
-                                    }
-                                };
-                            }
-                            if (eventData.input) {
-                                currentToolCallDict.function.arguments += normalizeKiroToolInput(eventData.input);
-                            }
-                            if (eventData.stop) {
-                                try {
-                                    const args = JSON.parse(currentToolCallDict.function.arguments);
-                                    currentToolCallDict.function.arguments = JSON.stringify(args);
-                                } catch (e) {
-                                    logger.warn(`[Kiro] Tool call arguments not valid JSON: ${currentToolCallDict.function.arguments}`);
-                                }
-                                toolCalls.push(currentToolCallDict);
-                                currentToolCallDict = null;
-                            }
-                        }
-                    } else if (!eventData.followupPrompt && eventData.content) {
-                        // 处理内容，保留原始转义序列以便后续解析工具调用
-                        fullContent += eventData.content;
-                    }
-                    break;
-                } catch (e) {
+                    eventData = JSON.parse(jsonCandidate);
+                } catch {
                     // JSON 解析失败，继续寻找下一个可能的结束位置
                     continue;
                 }
+
+                // Legacy text fixtures/responses have no binary frame headers.
+                if (!Buffer.isBuffer(rawData)) {
+                    const metered = readKiroMeteringCredits(eventData);
+                    if (metered !== null) credits = (credits ?? 0) + metered;
+                }
+                // 优先处理结构化工具调用事件
+                if (eventData.name && eventData.toolUseId) {
+                    if (eventData.name === KIRO_PLACEHOLDER_TOOL_NAME || ignoredToolUseIds.has(eventData.toolUseId)) {
+                        // 占位工具调用：丢弃，不生成真实 tool_use
+                        if (!ignoredToolUseIds.has(eventData.toolUseId)) {
+                            logger.warn(`[Kiro] Model attempted to call placeholder tool '${KIRO_PLACEHOLDER_TOOL_NAME}'; dropping it (no real tools were available for this request).`);
+                            ignoredToolUseIds.add(eventData.toolUseId);
+                        }
+                    } else {
+                        if (!currentToolCallDict) {
+                            currentToolCallDict = {
+                                id: eventData.toolUseId,
+                                type: "function",
+                                function: {
+                                    name: toolNameMaps?.fromKiroName ? toolNameMaps.fromKiroName(eventData.name) : eventData.name,
+                                    arguments: ""
+                                }
+                            };
+                        }
+                        if (eventData.input) {
+                            currentToolCallDict.function.arguments += normalizeKiroToolInput(eventData.input);
+                        }
+                        if (eventData.stop) {
+                            try {
+                                const args = JSON.parse(currentToolCallDict.function.arguments);
+                                currentToolCallDict.function.arguments = JSON.stringify(args);
+                            } catch (e) {
+                                logger.warn(`[Kiro] Tool call arguments not valid JSON: ${currentToolCallDict.function.arguments}`);
+                            }
+                            toolCalls.push(currentToolCallDict);
+                            currentToolCallDict = null;
+                        }
+                    }
+                } else if (!eventData.followupPrompt && eventData.content) {
+                    // 处理内容，保留原始转义序列以便后续解析工具调用
+                    fullContent += eventData.content;
+                }
+                break;
             }
         }
         
@@ -2476,8 +2497,7 @@ async saveCredentialsToFile(filePath, newData) {
             const headersLen = buffer.readUInt32BE(offset + 4);
 
             // 帧头合法性检查：非法则丢一字节重新同步（容错）
-            if (totalLen < 16 || totalLen > 16 * 1024 * 1024 ||
-                headersLen > totalLen - 16) {
+            if (!isKiroEventStreamFrameLength(totalLen, headersLen)) {
                 offset += 1;
                 continue;
             }
